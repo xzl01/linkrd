@@ -8,7 +8,7 @@ pub struct Envelope {
     pub message_id: u64,
     #[prost(message, optional, tag = "4")]
     pub reply_to: ::core::option::Option<MessageRef>,
-    #[prost(oneof = "envelope::Payload", tags = "10000, 10010, 10020, 10030, 11110, 11111")]
+    #[prost(oneof = "envelope::Payload", tags = "10000, 10010, 10020, 10030, 10100, 10110, 11110, 11111")]
     pub payload: ::core::option::Option<envelope::Payload>,
 }
 pub mod envelope {
@@ -22,6 +22,10 @@ pub mod envelope {
         ClipboardSetResponse(super::ClipboardSetResponse),
         #[prost(message, tag = "10030")]
         ClipboardChanged(super::ClipboardChanged),
+        #[prost(message, tag = "10100")]
+        RpcRequest(super::RpcRequest),
+        #[prost(message, tag = "10110")]
+        RpcReply(super::RpcReply),
         #[prost(message, tag = "11110")]
         Ping(super::Ping),
         #[prost(message, tag = "11111")]
@@ -43,6 +47,10 @@ pub struct Hello {
     pub max_frame_bytes: u32,
     #[prost(uint32, tag = "3")]
     pub max_clipboard_bytes: u32,
+    #[prost(string, tag = "4")]
+    pub agent_version: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub platform: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClipboardSetRequest {
@@ -152,4 +160,35 @@ impl ErrorCode {
             _ => None,
         }
     }
+}
+
+
+/// One JSON-RPC-like request carried over the Linkrd session. `params` is a
+/// UTF-8 JSON object; `method` names a desktop method such as `desktop.status`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RpcRequest {
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub method: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub params: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "4")]
+    pub timeout_ms: u32,
+}
+
+/// The reply to one `RpcRequest`. `result` is a UTF-8 JSON value. Error
+/// replies leave `result` empty and fill `error_code` / `error_detail`.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RpcReply {
+    #[prost(string, tag = "1")]
+    pub request_id: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub ok: bool,
+    #[prost(bytes = "vec", tag = "3")]
+    pub result: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub error_code: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub error_detail: ::prost::alloc::string::String,
 }

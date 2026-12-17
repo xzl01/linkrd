@@ -3,7 +3,7 @@ name = "linkrd"
 version = "0.1.0"
 edition = "2024"
 authors = ["hiifong <f@f.style>"]
-description = "USB ACM text clipboard synchronization agent for Linkr"
+description = "USB ACM clipboard and desktop RPC agent for Linkr"
 
 [features]
 default = ["wayland"]
@@ -40,3 +40,8 @@ windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_Sys
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+
+[target.'cfg(target_os = "linux")'.dependencies]
+atspi = { version = "0.30", default-features = false, features = ["proxies", "connection", "wrappers", "tokio", "zbus"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }

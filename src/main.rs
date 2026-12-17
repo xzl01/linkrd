@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use linkrd::{
     clipboard::{ClipboardMonitor, SystemClipboard},
-    install, logging, serial,
-    transport::{ConnectionOptions, run_connection},
+    desktop, install, logging, serial,
+    transport::{ConnectionOptions, run_connection_with_desktop},
 };
 use serialport::{SerialPortInfo, SerialPortType};
 
@@ -23,7 +23,7 @@ const DEFAULT_PID: u16 = 0x0104;
 #[command(
     version,
     args_conflicts_with_subcommands = true,
-    about = "USB ACM agent for bidirectional text clipboard synchronization"
+    about = "USB ACM clipboard and desktop RPC agent for Linkr"
 )]
 struct Args {
     #[command(subcommand)]
@@ -99,6 +99,83 @@ enum ManagementCommand {
     Autostart {
         #[command(subcommand)]
         action: AutostartCommand,
+    },
+    #[command(
+        about = "Debug desktop/window/accessibility RPC directly, bypassing the Linkr firmware"
+    )]
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum DesktopCommand {
+    #[command(about = "Report the effective desktop backend capabilities and environment")]
+    Status,
+    #[command(about = "List the current desktop windows as JSON")]
+    Windows,
+    #[command(about = "Read an AT-SPI accessibility snapshot of one window as JSON")]
+    Snapshot {
+        #[arg(long, help = "Window id from `linkrd desktop windows`, e.g. niri:4")]
+        window_id: String,
+        #[arg(
+            long,
+            default_value_t = 200,
+            help = "Maximum number of accessibility nodes (1-400)"
+        )]
+        max_nodes: usize,
+        #[arg(
+            long,
+            default_value_t = 8,
+            help = "Maximum accessibility tree depth (0-12)"
+        )]
+        max_depth: u32,
+    },
+    #[command(
+        about = "Snapshot one window, find an element by name/role and act on it (one process; for bypass-firmware debugging)"
+    )]
+    ActByName {
+        #[arg(long, help = "Window id from `linkrd desktop windows`")]
+        window_id: String,
+        #[arg(long, help = "Exact accessible name, e.g. 7 or C")]
+        name: String,
+        #[arg(long, help = "Optional role filter, e.g. button")]
+        role: Option<String>,
+        #[arg(long, default_value = "click", help = "Action name to send")]
+        action: String,
+        #[arg(long, help = "Value for set_value")]
+        value: Option<String>,
+        #[arg(
+            long,
+            default_value_t = 400,
+            help = "Maximum nodes for the temporary snapshot"
+        )]
+        max_nodes: usize,
+        #[arg(
+            long,
+            default_value_t = 24,
+            help = "Maximum depth for the temporary snapshot"
+        )]
+        max_depth: u32,
+    },
+    #[command(about = "Act on one element from a current accessibility snapshot")]
+    Act {
+        #[arg(long, help = "Window id used for the snapshot")]
+        window_id: String,
+        #[arg(long, help = "snapshotRevision returned by `linkrd desktop snapshot`")]
+        revision: u64,
+        #[arg(long, help = "elementId returned by the snapshot")]
+        element_id: String,
+        #[arg(long, help = "AT-SPI action name, e.g. press, or set_value")]
+        action: String,
+        #[arg(long, help = "Value for set_value")]
+        value: Option<String>,
+    },
+    #[command(about = "Focus a niri window by id")]
+    Focus {
+        #[arg(long, help = "Window id from `linkrd desktop windows`")]
+        window_id: String,
     },
 }
 
@@ -245,7 +322,123 @@ fn manage(command: &ManagementCommand) -> Result<()> {
             }
             AutostartCommand::Status => install::autostart_status(&directory)?,
         },
+        ManagementCommand::Desktop { action } => run_desktop_command(action)?,
     }
+    Ok(())
+}
+
+fn run_desktop_command(action: &DesktopCommand) -> Result<()> {
+    let mut backend = desktop::open();
+    if let DesktopCommand::ActByName {
+        window_id,
+        name,
+        role,
+        action,
+        value,
+        max_nodes,
+        max_depth,
+    } = action
+    {
+        let snapshot = backend
+            .dispatch(
+                "ax.snapshot",
+                serde_json::json!({
+                    "windowId": window_id,
+                    "maxNodes": max_nodes,
+                    "maxDepth": max_depth,
+                }),
+            )
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let nodes = snapshot
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("snapshot had no nodes array"))?;
+        let role_filter = role.as_deref().map(str::to_ascii_lowercase);
+        let found = nodes.iter().find(|node| {
+            let role_ok = role_filter.as_deref().is_none_or(|wanted| {
+                node.get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(wanted))
+            });
+            let name_ok = node
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value == name);
+            role_ok && name_ok
+        });
+        let Some(node) = found else {
+            anyhow::bail!(
+                "no accessible element named {name:?}{} in the snapshot",
+                role.as_deref()
+                    .map(|r| format!(" with role {r}"))
+                    .unwrap_or_default()
+            );
+        };
+        let element_id = node
+            .get("elementId")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("snapshot element has no elementId"))?;
+        let revision = snapshot
+            .get("snapshotRevision")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("snapshot has no snapshotRevision"))?;
+        let mut params = serde_json::json!({
+            "windowId": window_id,
+            "snapshotRevision": revision,
+            "elementId": element_id,
+            "action": action,
+        });
+        if let Some(value) = value {
+            params["value"] = serde_json::json!(value);
+        }
+        let result = backend
+            .dispatch("ax.act", params)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        return Ok(());
+    }
+    let (method, params) = match action {
+        DesktopCommand::Status => ("desktop.status", serde_json::json!({})),
+        DesktopCommand::Windows => ("windows.list", serde_json::json!({})),
+        DesktopCommand::Snapshot {
+            window_id,
+            max_nodes,
+            max_depth,
+        } => (
+            "ax.snapshot",
+            serde_json::json!({
+                "windowId": window_id,
+                "maxNodes": max_nodes,
+                "maxDepth": max_depth,
+            }),
+        ),
+        DesktopCommand::Act {
+            window_id,
+            revision,
+            element_id,
+            action,
+            value,
+        } => {
+            let mut params = serde_json::json!({
+                "windowId": window_id,
+                "snapshotRevision": revision,
+                "elementId": element_id,
+                "action": action,
+            });
+            if let Some(value) = value {
+                params["value"] = serde_json::json!(value);
+            }
+            ("ax.act", params)
+        }
+        DesktopCommand::ActByName { .. } => unreachable!("ActByName handled above"),
+        DesktopCommand::Focus { window_id } => {
+            ("window.focus", serde_json::json!({ "windowId": window_id }))
+        }
+    };
+    let value = backend
+        .dispatch(method, params)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
     Ok(())
 }
 
@@ -355,6 +548,7 @@ fn run(args: &Args) -> Result<()> {
         return Ok(());
     };
     tracing::info!("clipboard backend and watcher initialized");
+    let mut desktop_backend = desktop::open();
     let mut reconnect_delay = Duration::from_millis(500);
     let mut watcher_reported = false;
     while !shutdown.load(Ordering::Acquire) {
@@ -375,10 +569,11 @@ fn run(args: &Args) -> Result<()> {
                 .context("cannot clear stale ACM data")?;
             let mut reader = writer.try_clone().context("cannot clone ACM port")?;
             tracing::info!(port = %name, "ACM connected; waiting for Hello");
-            let result = run_connection(
+            let result = run_connection_with_desktop(
                 &mut reader,
                 &mut writer,
                 &mut clipboard,
+                &mut *desktop_backend,
                 &dirty,
                 &shutdown,
                 ConnectionOptions::default(),

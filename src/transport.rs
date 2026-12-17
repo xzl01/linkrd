@@ -1,5 +1,6 @@
 use crate::{
     clipboard::ClipboardBackend,
+    desktop::{DesktopBackend, NoopDesktop},
     framing::{FrameReader, encode_frame},
     protocol::{Envelope, HELLO_MAX_BYTES, MAX_FRAME_BYTES},
     session::Session,
@@ -40,10 +41,33 @@ impl Default for ConnectionOptions {
     }
 }
 
+/// Legacy clipboard-only entry point (kept for older tests/callers).
 pub fn run_connection<R: Read + Send, W: Write + Send>(
+    reader: R,
+    writer: W,
+    clipboard: &mut impl ClipboardBackend,
+    dirty: &AtomicBool,
+    shutdown: &AtomicBool,
+    options: ConnectionOptions,
+) -> Result<()> {
+    let mut desktop = NoopDesktop;
+    run_connection_with_desktop(
+        reader,
+        writer,
+        clipboard,
+        &mut desktop,
+        dirty,
+        shutdown,
+        options,
+    )
+}
+
+/// Run one Linkrd session with a desktop RPC backend.
+pub fn run_connection_with_desktop<R: Read + Send, W: Write + Send>(
     reader: R,
     mut writer: W,
     clipboard: &mut impl ClipboardBackend,
+    desktop: &mut dyn DesktopBackend,
     dirty: &AtomicBool,
     shutdown: &AtomicBool,
     options: ConnectionOptions,
@@ -113,7 +137,8 @@ pub fn run_connection<R: Read + Send, W: Write + Send>(
         });
 
         let result = (|| -> Result<()> {
-            let mut session = Session::new(*connection_id.as_bytes());
+            let mut session =
+                Session::new_with_capabilities(*connection_id.as_bytes(), &desktop.capabilities());
             let send = |message: &Envelope, limit: usize| -> Result<()> {
                 outgoing_tx
                     .try_send(encode_frame(message, limit)?)
@@ -146,7 +171,7 @@ pub fn run_connection<R: Read + Send, W: Write + Send>(
                     Ok(message) => {
                         crate::logging::record_incoming(&message);
                         let was_ready = session.is_ready();
-                        let messages = session.receive(message, clipboard)?;
+                        let messages = session.receive_with_desktop(message, clipboard, desktop)?;
                         if !was_ready && session.is_ready() {
                             send(&session.hello(), HELLO_MAX_BYTES)?;
                             tracing::info!("protocol session ready");

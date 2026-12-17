@@ -1,5 +1,6 @@
 use crate::{
     clipboard::ClipboardBackend,
+    desktop::{DesktopBackend, NoopDesktop},
     protocol::{self, *},
 };
 use clipboard_changed::State;
@@ -22,6 +23,7 @@ struct Peer {
     max_frame: usize,
     max_text: usize,
     write_text: bool,
+    rpc: bool,
 }
 
 struct CachedWrite {
@@ -30,8 +32,19 @@ struct CachedWrite {
     result: SetResult,
 }
 
+fn rpc_error(request_id: &str, code: &str, detail: &str) -> RpcReply {
+    RpcReply {
+        request_id: request_id.to_owned(),
+        ok: false,
+        result: Vec::new(),
+        error_code: code.to_owned(),
+        error_detail: detail.to_owned(),
+    }
+}
+
 pub struct Session {
     id: Vec<u8>,
+    hello: Hello,
     next_message: u64,
     peer: Option<Peer>,
     highest_received: u64,
@@ -43,8 +56,15 @@ pub struct Session {
 
 impl Session {
     pub fn new(id: [u8; 16]) -> Self {
+        Self::new_with_capabilities(id, &[])
+    }
+
+    /// Create a session whose Hello advertises the clipboard capabilities plus
+    /// the desktop RPC bridge and the backend's effective method capabilities.
+    pub fn new_with_capabilities(id: [u8; 16], extra_capabilities: &[String]) -> Self {
         Self {
             id: id.to_vec(),
+            hello: protocol::hello_with_capabilities(extra_capabilities),
             next_message: 2,
             peer: None,
             highest_received: 0,
@@ -61,7 +81,7 @@ impl Session {
             session_id: self.id.clone(),
             message_id: 1,
             reply_to: None,
-            payload: Some(Payload::Hello(protocol::hello())),
+            payload: Some(Payload::Hello(self.hello.clone())),
         }
     }
 
@@ -92,6 +112,16 @@ impl Session {
         &mut self,
         message: Envelope,
         clipboard: &mut impl ClipboardBackend,
+    ) -> Result<Vec<Envelope>, SessionError> {
+        self.receive_with_desktop(message, clipboard, &mut NoopDesktop)
+    }
+
+    /// Receive one Linkrd message, with a desktop backend available for RPC.
+    pub fn receive_with_desktop(
+        &mut self,
+        message: Envelope,
+        clipboard: &mut impl ClipboardBackend,
+        desktop: &mut dyn DesktopBackend,
     ) -> Result<Vec<Envelope>, SessionError> {
         if message.protocol_major != PROTOCOL_MAJOR
             || message.session_id.len() != 16
@@ -130,6 +160,7 @@ impl Session {
                 max_frame,
                 max_text: (hello.max_clipboard_bytes as usize).min(max_frame - CONTENT_OVERHEAD),
                 write_text: hello.capabilities.iter().any(|cap| cap == WRITE_TEXT),
+                rpc: hello.capabilities.iter().any(|cap| cap == RPC_V1),
             });
             self.highest_received = message.message_id;
             if let Some(peer) = &self.peer {
@@ -177,6 +208,7 @@ impl Session {
         self.highest_received = message.message_id;
         match payload {
             Payload::ClipboardSetRequest(request) => self.apply(reference, request, clipboard),
+            Payload::RpcRequest(request) => self.handle_rpc(reference, request, desktop),
             Payload::Ping(_) => Ok(vec![
                 self.envelope(Payload::Pong(Pong {}), Some(reference))?,
             ]),
@@ -192,10 +224,63 @@ impl Session {
                 Ok(Vec::new())
             }
             Payload::Hello(_) => Err(SessionError::Invalid("unexpected Hello")),
-            Payload::ClipboardSetResponse(_) | Payload::ClipboardChanged(_) => {
-                Err(SessionError::Invalid("message has wrong direction"))
-            }
+            Payload::ClipboardSetResponse(_)
+            | Payload::ClipboardChanged(_)
+            | Payload::RpcReply(_) => Err(SessionError::Invalid("message has wrong direction")),
         }
+    }
+
+    fn handle_rpc(
+        &mut self,
+        reference: MessageRef,
+        request: RpcRequest,
+        desktop: &mut dyn DesktopBackend,
+    ) -> Result<Vec<Envelope>, SessionError> {
+        let rpc_enabled = self.peer.as_ref().is_some_and(|peer| peer.rpc);
+        let reply = if !rpc_enabled {
+            rpc_error(
+                &request.request_id,
+                "unsupported",
+                "the peer did not advertise linkrd.rpc.v1",
+            )
+        } else if request.method.trim().is_empty() {
+            rpc_error(
+                &request.request_id,
+                "invalid_params",
+                "method must not be empty",
+            )
+        } else {
+            let params = if request.params.is_empty() {
+                Ok(serde_json::json!({}))
+            } else {
+                match serde_json::from_slice::<serde_json::Value>(&request.params) {
+                    Ok(serde_json::Value::Object(map)) => Ok(serde_json::Value::Object(map)),
+                    Ok(_) => Err("params must be a JSON object".to_owned()),
+                    Err(error) => Err(format!("params is not valid JSON: {error}")),
+                }
+            };
+            match params {
+                Err(detail) => rpc_error(&request.request_id, "invalid_params", &detail),
+                Ok(params) => match desktop.dispatch(request.method.trim(), params) {
+                    Ok(value) => match serde_json::to_vec(&value) {
+                        Ok(result) => RpcReply {
+                            request_id: request.request_id.clone(),
+                            ok: true,
+                            result,
+                            error_code: String::new(),
+                            error_detail: String::new(),
+                        },
+                        Err(error) => {
+                            rpc_error(&request.request_id, "internal_error", &error.to_string())
+                        }
+                    },
+                    Err(error) => rpc_error(&request.request_id, &error.code, &error.detail),
+                },
+            }
+        };
+        Ok(vec![
+            self.envelope(Payload::RpcReply(reply), Some(reference))?,
+        ])
     }
 
     pub fn observe(

@@ -1,4 +1,5 @@
 pub mod clipboard;
+pub mod desktop;
 pub mod framing;
 pub mod install;
 pub mod logging;
