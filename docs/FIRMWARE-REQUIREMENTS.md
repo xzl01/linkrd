@@ -1,7 +1,9 @@
 # Linkrd desktop RPC — firmware requirements
 
-Status: **request for firmware changes** (Linkrd side implemented in this
-branch and verified on dev233 Linux/niri with AT-SPI).
+Status: **device side implemented in the uncommitted `linkr/linkr` +
+`linkr/proto` working trees (2026-12-24)**; Linkrd side is implemented in this
+branch and was verified on dev233 Linux/niri with AT-SPI. See §11 for the
+implementation notes.
 
 ## 1. What is new on Linkrd
 
@@ -53,15 +55,20 @@ branch and verified on dev233 Linux/niri with AT-SPI).
 
 ## 3. WebSocket-facing additions (proposed fields)
 
-Current control `/ws` fields 42–45 are the clipboard channel. Add **unused**
-oneof tags; the numbers below are a proposal for the protocol owner to assign
-(do not reuse 42–45):
+Current control `/ws` fields 42–45 are the clipboard channel. But 46–49 are
+**already taken** in `linkr/proto`'s `ws_message.proto` (checked 2026-12-24):
+46/47 = USBStatusReq/Reply and 48/49 = StorageStatusReq/Reply. MessageType 21
+and 22 are USBStatus and StorageStatus too. Use the next free numbers instead
+(verified against the current proto):
 
 ```
-46 LinkrdStatusReq   (empty)
-47 LinkrdStatusReply
-48 LinkrdRpcReq
-49 LinkrdRpcReply
+MessageType 23 = LinkrdStatus
+MessageType 24 = LinkrdRpc
+
+50 LinkrdStatusReq   (empty)
+51 LinkrdStatusReply
+52 LinkrdRpcReq
+53 LinkrdRpcReply
 ```
 
 Suggested bodies:
@@ -94,7 +101,11 @@ LinkrdRpcReply {
 }
 ```
 
-- Add the token to every new `WsMessage` exactly like the other messages.
+- Add the token to every new `WsMessage` exactly like the other messages, and
+  the new `MessageType` values to the enum and the `MessageBody` oneof.
+  `internal/handler/ws/ws.go`'s `MessageBodyForLog` must redact Linkrd RPC
+  params/result (window titles, AX text) the way it already redacts clipboard
+  text; log only metadata (method, size, duration, error code).
 - `LinkrdStatusReq/Reply` is how the harness learns version, effective caps,
   and limits before calling anything. `capabilities` must come from Linkrd's
   Hello; do not advertise `ax.*` if Linkrd did not.
@@ -102,7 +113,7 @@ LinkrdRpcReply {
   protobuf. Preserve them byte-for-byte; do not pre-validate JSON in firmware.
 - At minimum support **512 KiB** `LinkrdRpcReply.result` (Linkrd's own frame
   limit is 2 MiB). If that is too large for the device/WS, add explicit chunk
-  fields (e.g. 50 `LinkrdRpcChunk {request_id, seq, total, data}`); never
+  fields (e.g. 54 `LinkrdRpcChunk {request_id, seq, total, data}`); never
   silently truncate. Advertise the real limit in status. Harness limits
   `maxNodes`/`maxDepth` as a second defence.
 - If the WS library needs a separate max message size, set it explicitly and
@@ -212,3 +223,101 @@ cargo build
 `cargo test` covers the RPC session (5 new tests) and existing clipboard tests;
 the debug CLI was exercised against the dev233 niri session with
 gnome-calculator.
+
+
+## 10. Source-level landing map (read 2026-12-24)
+
+The device's `/ws` control server and ACM bridge are the Go system service in
+`linkr/linkr` (module `linkr`, Go 1.27), **not** in `radxa-kvmapp`. Its WS wire
+protocol is generated from `linkr/proto` (`ws_message.proto`); `linkr`'s
+`go.mod` pins a pseudo-version of that module. Read against `linkr/linkr`
+@ `29b6eb2` and `linkr/proto` @ `2e0c1fc`.
+
+- **Control WS**: `internal/router/ws/ws.go` — the `router` map from
+  `pb.MessageType` to a handler, plus the per-connection subscription loops
+  (clipboard status, USB status, SD); `internal/router/ws/reader.go` —
+  `authorizeMessage` validates the token inside every message.
+  `/ws` is registered in `internal/router/init.go` (and `/ws/media` is
+  reverse-proxied to `radxa-kvmapp`). The handler loop is synchronous: one
+  goroutine per connection handles messages in order, so a long RPC must not
+  block it.
+- **Closest model — clipboard**: `internal/handler/ws/clipboard/clipboard.go`
+  → `internal/service/clipboard/clipboard.go`. `Manager.connect` opens a
+  `linkrdpeer` session, runs `Handshake`, then one loop serves clipboard
+  writes and `Poll`s for `ClipboardChanged`. `usb_runtime.go` watches the USB
+  gadget state, opens the ACM node (from the USB model) and retries on
+  disconnect; the ACM function itself is in
+  `internal/pkg/usbgadget/functions/acm/acm.go`.
+- **Linkrd peer protocol**: `internal/pkg/linkrdpeer/{framing,client,peer}.go`
+  plus `internal/pkg/linkrdpeer/protocol/linkrd.pb.go`. That checkout has
+  **only the generated Go** (no `.proto` source): its `Hello` lacks
+  `agent_version`/`platform` (fields 4/5) and has no `RpcRequest`/`RpcReply`
+  (tags 10100/10110). To implement this request, add a `.proto` to the repo
+  (reconstructed from the Linkrd protocol), regenerate the Go, change
+  `greeting()` to advertise `linkrd.rpc.v1` only when the bridge is ready, and
+  parse the peer Hello's capabilities. Linkrd answers `unsupported` unless the
+  firmware Hello carries `linkrd.rpc.v1`; the method caps come from Linkrd's
+  Hello.
+- **RPC loop**: `linkrdpeer.Client.receiveMessage` already enforces protocol
+  major, 16-byte session, strictly increasing message IDs, Ping/Pong and
+  `reply_to` matching. Reuse that: send `RpcRequest` with a fresh message ID,
+  remember (message ID, WS owner conn, request_id), accept exactly one
+  `RpcReply` whose `reply_to` matches it and `request_id` echoes it, and drop
+  the pending entry when the request times out, the WS closes, or the ACM
+  session ends. The Linkrd session ignores `RpcRequest.timeout_ms`, so the
+  firmware must enforce it (Linkrd's snapshot budget is 8 s; allow ≥10 s).
+  Do not retry: `ax.act` may have side effects.
+- **Auth / ownership**: this WS has no owner or lease concept — every
+  connection with a valid token passes `authorizeMessage` (multiple browser
+  connections are allowed). So "only the control owner" from §4 has to be an
+  explicit new rule (or dropped); the minimum safe default is the existing
+  token check plus a per-connection in-flight cap and per-connection reply
+  routing. Do not broadcast RPC replies.
+- **Registration**: add the two `MessageType`s to `router` (or `register(...)`
+  in `init`), add the handler package (e.g. `internal/handler/ws/linkrd/`), and
+  add the status subscription path only if pushed status is wanted; a plain
+  request/reply `LinkrdStatusReq` is enough for the harness.
+
+
+## 11. Implementation notes (device side, uncommitted, 2026-12-24)
+
+- `linkr/proto` (`ws_message.proto` + regenerated `ws_message.pb.go`):
+  `MessageType.LinkrdStatus=23`, `LinkrdRpc=24`; `WsMessage` tags 50–53;
+  messages `LinkrdStatusReq/Reply`, `LinkrdRpcReq/Reply`. Bodies as in §3
+  (field order unchanged; PascalCase proto names, e.g. `RequestId`,
+  `MaxRequestBytes`).
+- `linkr/linkr`:
+  - `internal/pkg/linkrdpeer/protocol/linkrd.proto` (new source, reconstructed
+    from the Linkrd v1 protocol) + regenerated `linkrd.pb.go`: Hello 4/5
+    (`agent_version`, `platform`) and RpcRequest 10100 / RpcReply 10110.
+  - `internal/pkg/linkrdpeer`: `greeting()` advertises `linkrd.rpc.v1`;
+    `Capabilities/AgentVersion/Platform/SupportsRPC` accessors; `SendRPC`;
+    RpcReply is delivered through `OnRpcReply(reply, reply_to.message_id)`.
+  - `internal/service/clipboard/rpc.go`: limits (`MaxRPCRequestBytes` 512 KiB,
+    `MaxRPCResponseBytes` 1 MiB, default timeout 10 s, max 30 s, 8 in flight),
+    `Manager.Rpc`, `Manager.LinkrdStatus`, pending table keyed by the Linkrd
+    message id (not by request_id), late replies ignored, timeout/ctx cancel
+    deletes the entry, session end fails all pending with `disconnected`.
+  - `internal/handler/ws/linkrd/linkrd.go`: `LinkrdStatus` synchronous reply;
+    `LinkrdRpc` runs on its own goroutine on the connection context; status
+    errors use `MessageCode=1` while the structured `LinkrdRpcReply` carries
+    `ok/error_code/error_detail`. Per-connection cap 4, global cap 8.
+  - `internal/router/ws/ws.go`: registers `LinkrdStatus`; special-cases
+    `LinkrdRpc` off the connection read loop (snapshot can take 8 s) so Ping and
+    other messages keep flowing. `MessageBodyForLog`/`bodyForLog` redact both
+    Linkrd message types (like clipboard text).
+  - Tests: `internal/pkg/linkrdpeer/rpc_test.go` (in-memory ACMP peer;
+    handshake/accessors/SendRPC+callback/old Linkrd/malformed reply),
+    `internal/service/clipboard/rpc_test.go` (fake Linkrd over `net.Pipe`:
+    status, relay, timeout+late reply, session-end cleanup, capability gate),
+    `internal/router/ws/ws_test.go` (WS routing: status, bad request,
+    not_connected, Ping still responsive), `internal/handler/ws/ws_test.go`
+    (redaction). Relevant tests pass on Linux (dev233).
+- `linkr/linkr/go.mod` has a temporary `replace forgejo.vamrs.org/linkr/proto
+  => ../linkr-proto` so the two uncommitted working trees build together.
+  After `linkr/proto` is committed/pushed, drop the replace and `go get
+  forgejo.vamrs.org/linkr/proto@<new commit>`.
+- Not done / still a policy decision: the device WS has no owner/lease concept,
+  so §4's "only the current control owner" is not enforced; RPC follows the
+  existing per-message-token auth (any authenticated connection) plus the
+  per-connection/global in-flight caps. No request retries are performed.
