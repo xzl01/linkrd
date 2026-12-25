@@ -1,9 +1,9 @@
 # Linkrd desktop RPC — firmware requirements
 
-Status: **device side implemented in the uncommitted `linkr/linkr` +
-`linkr/proto` working trees (2026-12-24)**; Linkrd side is implemented in this
-branch and was verified on dev233 Linux/niri with AT-SPI. See §11 for the
-implementation notes.
+Status: **device side implemented on the `cua` branches of `linkr/linkr` and
+`linkr/proto` (2026-12-25)**; Linkrd side is implemented in this branch and was
+verified on dev233 Linux/niri with AT-SPI. See §11 for the implementation
+notes.
 
 ## 1. What is new on Linkrd
 
@@ -313,10 +313,10 @@ protocol is generated from `linkr/proto` (`ws_message.proto`); `linkr`'s
     `internal/router/ws/ws_test.go` (WS routing: status, bad request,
     not_connected, Ping still responsive), `internal/handler/ws/ws_test.go`
     (redaction). Relevant tests pass on Linux (dev233).
-- `linkr/linkr/go.mod` has a temporary `replace forgejo.vamrs.org/linkr/proto
-  => ../linkr-proto` so the two uncommitted working trees build together.
-  After `linkr/proto` is committed/pushed, drop the replace and `go get
-  forgejo.vamrs.org/linkr/proto@<new commit>`.
+- `linkr/proto` `cua`: commit `e8564dd` (ws_message.proto + generated pb).
+  `linkr/linkr` `cua`: commit `1cda863`; its `go.mod` pins
+  `forgejo.vamrs.org/linkr/proto v0.13.1-0.20261225015324-e8564dd27135` (the
+  pushed `cua` branch; no replace directive).
 - Not done / still a policy decision: the device WS has no owner/lease concept,
   so §4's "only the current control owner" is not enforced; RPC follows the
   existing per-message-token auth (any authenticated connection) plus the
