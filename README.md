@@ -7,9 +7,14 @@ protocol.
 It also carries an optional **desktop RPC** preview for window listing and
 accessibility actions. That firmware-facing protocol is documented in
 [docs/FIRMWARE-REQUIREMENTS.md](docs/FIRMWARE-REQUIREMENTS.md) and the method
-reference is in [docs/DESKTOP-RPC.md](docs/DESKTOP-RPC.md). The first backend is
-Linux (niri + AT-SPI); other platforms answer `unsupported` and keep clipboard
-working. `linkrd desktop ...` runs the backend directly, bypassing serial/firmware.
+reference is in [docs/DESKTOP-RPC.md](docs/DESKTOP-RPC.md). The desktop
+backends cover Linux niri, GNOME, and KDE Plasma sessions, plus Windows. Linux
+uses niri IPC where available, the Linkrd GNOME Shell extension
+for GNOME window focus, and the AT-SPI registry for KDE and other accessible
+Linux desktops. Windows uses Win32 window enumeration and UI Automation for
+accessibility actions. `linkrd desktop ...` runs the backend directly,
+bypassing serial/firmware. Unsupported operating systems keep clipboard
+synchronization available and report no desktop capabilities.
 
 Only UTF-8 plain text is synchronized, including empty text. Support for images,
 files, and chunked transfers is not yet implemented.

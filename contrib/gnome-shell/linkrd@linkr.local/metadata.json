@@ -1,0 +1,13 @@
+{
+  "uuid": "linkrd@linkr.local",
+  "name": "Linkrd Desktop Bridge",
+  "description": "Local window listing and focus bridge for Linkrd on GNOME Wayland.",
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49"
+  ],
+  "version": 1
+}

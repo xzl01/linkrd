@@ -1,11 +1,11 @@
-//! Linux desktop backend: niri window list/focus via the niri IPC CLI and
-//! AT-SPI accessibility for window controls and actions.
+//! Linux desktop backend: niri or GNOME Shell windows, with AT-SPI
+//! accessibility for window controls and actions.
 //!
-//! This first backend deliberately targets the niri session used by the
-//! reference machine. AT-SPI works across toolkits; `windows.list` and
-//! `window.focus` use niri's documented `niri msg` interface. If niri is not
-//! reachable, only the AT-SPI methods can be advertised; callers get explicit
-//! `unsupported`/`niri_unavailable` errors rather than a guessed window list.
+//! niri is preferred when its IPC socket/CLI is available. On GNOME, window
+//! listing and focus use the Linkrd GNOME Shell extension and do not depend on
+//! AT-SPI. If the extension is absent, the top-level accessible frames exposed
+//! on the AT-SPI bus remain a fallback for window listing. AX read/act always
+//! use AT-SPI; its failure never makes a GNOME session fall back to niri.
 
 use super::{
     AX_ACT_V1, AX_READ_V1, DesktopBackend, DesktopError, WINDOW_FOCUS_V1, WINDOWS_LIST_V1,
@@ -30,6 +30,8 @@ use std::{
 use tokio::time::timeout;
 
 const NIRI_CAP: &str = "niri";
+const GNOME_CAP: &str = "gnome";
+const KDE_CAP: &str = "kde";
 const DEFAULT_MAX_NODES: usize = 200;
 const HARD_MAX_NODES: usize = 400;
 const DEFAULT_MAX_DEPTH: u32 = 16;
@@ -73,13 +75,33 @@ struct Bounds {
     height: i32,
 }
 
-struct NiriWindow {
-    id: u64,
+#[derive(Clone, Debug)]
+struct DesktopWindow {
+    id: String,
     title: String,
     app_id: String,
     pid: Option<u32>,
     workspace_id: Option<u64>,
     focused: bool,
+    /// Exact AT-SPI child index for GNOME windows. niri windows use `None`.
+    child_index: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowBackend {
+    Niri,
+    Gnome,
+    Atspi,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    backend: WindowBackend,
+    atspi: bool,
+    gnome_session: bool,
+    kde_session: bool,
+    gnome_extension: bool,
 }
 
 impl LinuxDesktop {
@@ -99,24 +121,71 @@ impl LinuxDesktop {
         self.runtime.block_on(future)
     }
 
-    fn probe(&self) -> (bool, bool) {
-        let niri = self.niri_windows().is_ok();
+    fn probe(&self) -> Probe {
+        let gnome_session = Self::is_gnome_session();
+        let kde_session = Self::is_kde_session();
         let atspi = self.block_on(async {
             matches!(
                 timeout(STATUS_TIMEOUT, AccessibilityConnection::new()).await,
                 Ok(Ok(_))
             )
         });
-        (niri, atspi)
+        if gnome_session {
+            let gnome_extension = Self::gnome_extension_ready();
+            let backend = if gnome_extension || atspi {
+                WindowBackend::Gnome
+            } else {
+                WindowBackend::Unavailable
+            };
+            return Probe {
+                backend,
+                atspi,
+                gnome_session,
+                kde_session: false,
+                gnome_extension,
+            };
+        }
+        let niri = self.niri_windows().is_ok();
+        let backend = if niri {
+            WindowBackend::Niri
+        } else if atspi {
+            // KDE Plasma, XFCE, Cinnamon, and other Linux desktops expose
+            // top-level frames through AT-SPI even when they have no native
+            // window-list RPC. This generic provider keeps the window id tied
+            // to the app PID and AT-SPI child index.
+            WindowBackend::Atspi
+        } else {
+            WindowBackend::Unavailable
+        };
+        Probe {
+            backend,
+            atspi,
+            gnome_session: false,
+            kde_session,
+            gnome_extension: false,
+        }
     }
 
-    fn capabilities_for(&self, niri: bool, atspi: bool) -> Vec<String> {
+    fn capabilities_for(&self, probe: Probe) -> Vec<String> {
         let mut caps = Vec::new();
-        if niri {
+        if probe.backend == WindowBackend::Niri
+            || (probe.backend == WindowBackend::Gnome && (probe.gnome_extension || probe.atspi))
+            || probe.backend == WindowBackend::Atspi
+        {
             caps.push(WINDOWS_LIST_V1.to_owned());
+        }
+        if probe.backend == WindowBackend::Niri
+            || (probe.backend == WindowBackend::Gnome && probe.gnome_extension)
+            || probe.backend == WindowBackend::Atspi
+        {
             caps.push(WINDOW_FOCUS_V1.to_owned());
         }
-        if niri && atspi {
+        if probe.atspi
+            && matches!(
+                probe.backend,
+                WindowBackend::Niri | WindowBackend::Gnome | WindowBackend::Atspi
+            )
+        {
             caps.push(AX_READ_V1.to_owned());
             caps.push(AX_ACT_V1.to_owned());
         }
@@ -124,22 +193,57 @@ impl LinuxDesktop {
     }
 
     fn status(&self) -> Value {
-        let (niri, atspi) = self.probe();
-        let caps = self.capabilities_for(niri, atspi);
+        let probe = self.probe();
+        let caps = self.capabilities_for(probe);
         let mut notes = Vec::new();
-        if !niri {
-            notes.push("niri window list/focus unavailable (NIRI_SOCKET and niri msg required)");
+        let (desktop, backend_name, windows) = match probe.backend {
+            WindowBackend::Niri => (NIRI_CAP, "linux-niri-atspi", true),
+            WindowBackend::Gnome => (GNOME_CAP, "linux-gnome-atspi", true),
+            WindowBackend::Atspi if probe.kde_session => (KDE_CAP, "linux-kde-atspi", true),
+            WindowBackend::Atspi => ("linux", "linux-atspi", true),
+            WindowBackend::Unavailable if probe.gnome_session => {
+                notes.push("GNOME session detected, but neither the Linkrd GNOME Shell extension nor the AT-SPI accessibility bus is available");
+                (GNOME_CAP, "linux-gnome-atspi", false)
+            }
+            WindowBackend::Unavailable => {
+                notes.push("no supported window backend (requires niri, GNOME bridge, or an AT-SPI session such as KDE Plasma)");
+                ("unknown", "linux-unavailable", false)
+            }
+        };
+        if probe.backend == WindowBackend::Atspi {
+            notes.push(if probe.kde_session {
+                "KDE window list and focus use the AT-SPI application registry"
+            } else {
+                "window list and focus use the generic AT-SPI application registry"
+            });
+            notes.push("applications must expose an AT-SPI window frame to appear in windows.list");
         }
-        if !atspi {
+        if probe.backend == WindowBackend::Gnome {
+            if probe.gnome_extension {
+                notes.push(
+                    "GNOME window list and focus are provided by the Linkrd GNOME Shell extension",
+                );
+            } else {
+                notes.push("GNOME window list comes from AT-SPI frames; applications without an accessibility bridge are not listed");
+                notes.push("window.focus is unavailable until the Linkrd GNOME Shell extension is enabled and the session restarted");
+            }
+            if !probe.atspi {
+                notes.push("GNOME AT-SPI accessibility bus unavailable; AX read/act are disabled");
+            }
+        }
+        if !probe.atspi
+            && probe.backend != WindowBackend::Gnome
+            && probe.backend != WindowBackend::Unavailable
+        {
             notes.push("AT-SPI accessibility bus unavailable; enable toolkit accessibility in the desktop session");
         }
         status_value(
             caps,
-            "linux-niri-atspi",
+            backend_name,
             json!({
-                "desktop": if niri { NIRI_CAP } else { "unknown" },
-                "accessibility": atspi,
-                "windows": niri,
+                "desktop": desktop,
+                "accessibility": probe.atspi,
+                "windows": windows,
                 "notes": notes,
             }),
         )
@@ -205,7 +309,7 @@ impl LinuxDesktop {
         })
     }
 
-    fn niri_windows(&self) -> Result<Vec<NiriWindow>, DesktopError> {
+    fn niri_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
         let value = self.niri_json(&["msg", "--json", "windows"])?;
         let entries = value.as_array().ok_or_else(|| {
             DesktopError::new("niri_unavailable", "niri windows response was not an array")
@@ -215,8 +319,8 @@ impl LinuxDesktop {
             let Some(id) = entry.get("id").and_then(Value::as_u64) else {
                 continue;
             };
-            windows.push(NiriWindow {
-                id,
+            windows.push(DesktopWindow {
+                id: format!("niri:{id}"),
                 title: entry
                     .get("title")
                     .and_then(Value::as_str)
@@ -236,6 +340,7 @@ impl LinuxDesktop {
                     .get("is_focused")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                child_index: None,
             });
         }
         Ok(windows)
@@ -254,23 +359,63 @@ impl LinuxDesktop {
             })
     }
 
-    fn find_window(&self, window_id: &str) -> Result<NiriWindow, DesktopError> {
+    fn find_window(&self, window_id: &str) -> Result<DesktopWindow, DesktopError> {
+        if window_id.starts_with("gnome:") {
+            return self
+                .gnome_windows()?
+                .into_iter()
+                .find(|window| window.id == window_id)
+                .ok_or_else(|| {
+                    DesktopError::new("not_found", format!("window {window_id} is no longer open"))
+                });
+        }
+        if window_id.starts_with("kde:") || window_id.starts_with("atspi:") {
+            return self
+                .atspi_windows(if window_id.starts_with("kde:") {
+                    KDE_CAP
+                } else {
+                    "linux"
+                })?
+                .into_iter()
+                .find(|window| window.id == window_id)
+                .ok_or_else(|| {
+                    DesktopError::new("not_found", format!("window {window_id} is no longer open"))
+                });
+        }
         let id = Self::parse_window_id(window_id)?;
+        let key = format!("niri:{id}");
         self.niri_windows()?
             .into_iter()
-            .find(|window| window.id == id)
+            .find(|window| window.id == key)
             .ok_or_else(|| DesktopError::new("not_found", format!("window {id} is no longer open")))
     }
 
     fn list_windows(&self) -> Result<Value, DesktopError> {
-        let (niri, atspi) = self.probe();
-        let caps = self.capabilities_for(niri, atspi);
-        let windows = self.niri_windows()?;
+        let probe = self.probe();
+        let caps = self.capabilities_for(probe);
+        let (desktop, windows) = match probe.backend {
+            WindowBackend::Niri => (NIRI_CAP, self.niri_windows()?),
+            WindowBackend::Gnome => (GNOME_CAP, self.gnome_windows()?),
+            WindowBackend::Atspi if probe.kde_session => (KDE_CAP, self.atspi_windows(KDE_CAP)?),
+            WindowBackend::Atspi => ("linux", self.atspi_windows("linux")?),
+            WindowBackend::Unavailable if probe.gnome_session => {
+                return Err(DesktopError::new(
+                    "gnome_backend_unavailable",
+                    "GNOME session detected, but neither the Linkrd GNOME Shell extension nor the AT-SPI accessibility bus is available; enable the extension or restore AT-SPI",
+                ));
+            }
+            WindowBackend::Unavailable => {
+                return Err(DesktopError::new(
+                    "niri_unavailable",
+                    "no GNOME session and no reachable niri window manager; this backend supports niri and GNOME",
+                ));
+            }
+        };
         let out: Vec<Value> = windows
             .into_iter()
             .map(|window| {
                 json!({
-                    "windowId": format!("niri:{}", window.id),
+                    "windowId": window.id,
                     "appId": window.app_id,
                     "appName": window.app_id,
                     "title": window.title,
@@ -281,7 +426,7 @@ impl LinuxDesktop {
                 })
             })
             .collect();
-        Ok(json!({ "windows": out, "desktop": NIRI_CAP, "capabilities": caps }))
+        Ok(json!({ "windows": out, "desktop": desktop, "capabilities": caps }))
     }
 
     fn focus_window(&self, params: &Value) -> Result<Value, DesktopError> {
@@ -289,6 +434,14 @@ impl LinuxDesktop {
             .get("windowId")
             .and_then(Value::as_str)
             .ok_or_else(|| DesktopError::new("invalid_params", "window.focus requires windowId"))?;
+        if window_id.starts_with("gnome:") {
+            let window = self.find_window(window_id)?;
+            return self.focus_gnome_window(&window);
+        }
+        if window_id.starts_with("kde:") || window_id.starts_with("atspi:") {
+            let window = self.find_window(window_id)?;
+            return self.focus_atspi_window(&window);
+        }
         let id = Self::parse_window_id(window_id)?;
         // Make sure the id still names a live niri window before sending an action.
         let _window = self.find_window(window_id)?;
@@ -309,6 +462,260 @@ impl LinuxDesktop {
             ));
         }
         Ok(json!({ "ok": true, "windowId": window_id }))
+    }
+
+    /* ---------------- GNOME window list/focus (AT-SPI) ---------------- */
+
+    fn is_gnome_session() -> bool {
+        ["XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP"]
+            .into_iter()
+            .filter_map(|name| env::var(name).ok())
+            .any(|desktop| desktop.to_ascii_lowercase().contains("gnome"))
+    }
+
+    fn is_kde_session() -> bool {
+        [
+            "XDG_CURRENT_DESKTOP",
+            "XDG_SESSION_DESKTOP",
+            "KDE_FULL_SESSION",
+        ]
+        .into_iter()
+        .filter_map(|name| env::var(name).ok())
+        .any(|desktop| {
+            let value = desktop.to_ascii_lowercase();
+            value.contains("kde") || value.contains("plasma") || value == "1"
+        })
+    }
+
+    fn gnome_windows(&self) -> Result<Vec<DesktopWindow>, DesktopError> {
+        let extension_error = if Self::gnome_extension_ready() {
+            match Self::gnome_extension_windows() {
+                Ok(windows) => return Ok(windows),
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        let atspi_result = self.block_on(async {
+            match timeout(SNAPSHOT_TIMEOUT, atspi_windows_async("gnome")).await {
+                Ok(result) => result,
+                Err(_) => Err(DesktopError::new(
+                    "timeout",
+                    "GNOME accessibility window enumeration exceeded its 8-second deadline",
+                )),
+            }
+        });
+        match (extension_error, atspi_result) {
+            (_, Ok(windows)) => Ok(windows),
+            (Some(extension), Err(atspi)) => Err(DesktopError::new(
+                "gnome_unavailable",
+                format!(
+                    "GNOME Shell extension window listing failed ({}); AT-SPI fallback also failed ({})",
+                    extension.detail, atspi.detail
+                ),
+            )),
+            (None, Err(atspi)) => Err(atspi),
+        }
+    }
+
+    fn atspi_windows(&self, desktop: &str) -> Result<Vec<DesktopWindow>, DesktopError> {
+        self.block_on(async {
+            match timeout(SNAPSHOT_TIMEOUT, atspi_windows_async(desktop)).await {
+                Ok(result) => result,
+                Err(_) => Err(DesktopError::new(
+                    "timeout",
+                    "AT-SPI window enumeration exceeded its 8-second deadline",
+                )),
+            }
+        })
+    }
+
+    fn focus_atspi_window(&self, window: &DesktopWindow) -> Result<Value, DesktopError> {
+        let pid = window.pid.ok_or_else(|| {
+            DesktopError::new("ax_unavailable", "AT-SPI window has no owning process id")
+        })?;
+        let title = window.title.clone();
+        let child_index = window.child_index;
+        let focused = self.block_on(async {
+            match timeout(
+                SNAPSHOT_TIMEOUT,
+                atspi_focus_async(pid, &title, child_index),
+            )
+            .await
+            {
+                Ok(result) => result,
+                Err(_) => Err(DesktopError::new(
+                    "timeout",
+                    "AT-SPI window focus exceeded its 8-second deadline",
+                )),
+            }
+        })?;
+        if !focused {
+            return Err(DesktopError::new(
+                "action_failed",
+                "AT-SPI GrabFocus returned false",
+            ));
+        }
+        Ok(json!({ "ok": true, "windowId": window.id }))
+    }
+
+    fn gnome_extension_call(method: &str, args: &[&str]) -> Result<Value, DesktopError> {
+        let mut command = Command::new("busctl");
+        command.args([
+            "--user",
+            "--json=short",
+            "call",
+            "org.linkrd.GnomeBridge",
+            "/org/linkrd/GnomeBridge",
+            "org.linkrd.GnomeBridge",
+            method,
+        ]);
+        command.args(args);
+        let output = command.output().map_err(|error| {
+            DesktopError::new(
+                "action_failed",
+                format!("could not run busctl for the GNOME Shell extension: {error}"),
+            )
+        })?;
+        if !output.status.success() {
+            let detail = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            return Err(DesktopError::new(
+                "action_failed",
+                format!("GNOME Shell extension call {method} failed: {detail}"),
+            ));
+        }
+        let envelope: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+            DesktopError::new(
+                "action_failed",
+                format!("busctl returned invalid JSON: {error}"),
+            )
+        })?;
+        let data = envelope
+            .get("data")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first())
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                DesktopError::new(
+                    "action_failed",
+                    format!("busctl reply for {method} did not contain data"),
+                )
+            })?;
+        serde_json::from_str(data).map_err(|error| {
+            DesktopError::new(
+                "action_failed",
+                format!("GNOME Shell extension returned invalid JSON: {error}"),
+            )
+        })
+    }
+
+    fn gnome_extension_windows() -> Result<Vec<DesktopWindow>, DesktopError> {
+        let reply = Self::gnome_extension_call("ListWindows", &[])?;
+        let entries = reply
+            .get("windows")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                DesktopError::new(
+                    "action_failed",
+                    "GNOME Shell extension ListWindows reply did not contain a windows array",
+                )
+            })?;
+        let mut windows = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let Some(id) = entry.get("windowId").and_then(Value::as_str) else {
+                continue;
+            };
+            windows.push(DesktopWindow {
+                id: id.to_owned(),
+                title: entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                app_id: entry
+                    .get("appId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                pid: entry
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|pid| u32::try_from(pid).ok()),
+                workspace_id: entry.get("workspaceId").and_then(Value::as_u64),
+                focused: entry
+                    .get("focused")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                child_index: None,
+            });
+        }
+        Ok(windows)
+    }
+
+    fn gnome_extension_ready() -> bool {
+        Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.linkrd.GnomeBridge",
+                "--object-path",
+                "/org/linkrd/GnomeBridge",
+                "--method",
+                "org.linkrd.GnomeBridge.Ping",
+            ])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    fn focus_gnome_window(&self, window: &DesktopWindow) -> Result<Value, DesktopError> {
+        if !Self::gnome_extension_ready() {
+            return Err(DesktopError::new(
+                "unsupported",
+                "GNOME window focus requires the Linkrd GNOME Shell extension to be enabled",
+            ));
+        }
+        let reply = match Self::gnome_extension_call("FocusWindowById", &["s", &window.id]) {
+            Ok(reply) => reply,
+            Err(by_id_error) => {
+                // Older installed extensions only have FocusWindow(pid, title).
+                // Keep focus working until the updated extension is loaded.
+                let Some(pid) = window.pid else {
+                    return Err(by_id_error);
+                };
+                let pid_text = pid.to_string();
+                Self::gnome_extension_call("FocusWindow", &["us", &pid_text, &window.title])
+                    .map_err(|legacy_error| {
+                        DesktopError::new(
+                            "action_failed",
+                            format!(
+                                "GNOME focus failed by window id ({}) and by legacy pid/title ({})",
+                                by_id_error.detail, legacy_error.detail
+                            ),
+                        )
+                    })?
+            }
+        };
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(json!({
+                "ok": true,
+                "windowId": window.id,
+                "nativeWindowId": reply.get("nativeWindowId").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        let reason = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("action_failed");
+        let code = if reason == "not_found" {
+            "not_found"
+        } else {
+            "action_failed"
+        };
+        Err(DesktopError::new(
+            code,
+            format!("GNOME Shell focus extension returned {reason}"),
+        ))
     }
 
     /* ---------------- AT-SPI snapshot ---------------- */
@@ -345,7 +752,7 @@ impl LinuxDesktop {
         let result = self.block_on(async {
             match timeout(
                 SNAPSHOT_TIMEOUT,
-                snapshot_async(pid, &title, max_nodes, max_depth),
+                snapshot_async(pid, &title, max_nodes, max_depth, meta.child_index),
             )
             .await
             {
@@ -488,8 +895,7 @@ impl LinuxDesktop {
 
 impl DesktopBackend for LinuxDesktop {
     fn capabilities(&self) -> Vec<String> {
-        let (niri, atspi) = self.probe();
-        self.capabilities_for(niri, atspi)
+        self.capabilities_for(self.probe())
     }
 
     fn dispatch(&mut self, method: &str, params: Value) -> Result<Value, DesktopError> {
@@ -599,6 +1005,7 @@ async fn choose_window(
     conn: &AccessibilityConnection,
     app_ref: &ObjectRefOwned,
     title: &str,
+    child_index: Option<usize>,
 ) -> Result<ObjectRefOwned, DesktopError> {
     let app = app_ref
         .as_accessible_proxy(conn.connection())
@@ -627,27 +1034,149 @@ async fn choose_window(
         };
         let role = proxy.get_role_name().await.unwrap_or_default();
         let name = proxy.name().await.unwrap_or_default();
-        candidates.push((child, role, name));
+        candidates.push((index as usize, child, role, name));
     }
-    // Prefer the exact window title (niri and AT-SPI both report the title).
-    if !title.is_empty() {
-        if let Some((child, _, _)) = candidates.iter().find(|(_, _, name)| name == title) {
+    // GNOME window ids carry the exact AT-SPI child index observed by windows.list.
+    if let Some(wanted) = child_index {
+        if let Some((_, child, _, _)) = candidates.iter().find(|(index, _, _, _)| *index == wanted)
+        {
             return Ok(child.clone());
         }
     }
-    if let Some((child, _, _)) = candidates.iter().find(|(_, role, _)| is_window_role(role)) {
+    // Prefer the exact window title (niri and AT-SPI both report the title).
+    if !title.is_empty() {
+        if let Some((_, child, _, _)) = candidates.iter().find(|(_, _, _, name)| name == title) {
+            return Ok(child.clone());
+        }
+    }
+    if let Some((_, child, _, _)) = candidates
+        .iter()
+        .find(|(_, _, role, _)| is_window_role(role))
+    {
         return Ok(child.clone());
     }
     candidates
         .into_iter()
         .next()
-        .map(|(child, _, _)| child)
+        .map(|(_, child, _, _)| child)
         .ok_or_else(|| {
             DesktopError::new(
                 "ax_unavailable",
                 "no accessible window was found for this application",
             )
         })
+}
+
+async fn atspi_windows_async(prefix: &str) -> Result<Vec<DesktopWindow>, DesktopError> {
+    let conn = AccessibilityConnection::new().await.map_err(|error| {
+        DesktopError::new(
+            "ax_unavailable",
+            format!("could not connect to AT-SPI for window enumeration: {error}"),
+        )
+    })?;
+    let roots = registry_roots(&conn).await?;
+    let dbus = DBusProxy::new(conn.connection()).await.map_err(|error| {
+        DesktopError::new(
+            "ax_unavailable",
+            format!("could not query the accessibility bus: {error}"),
+        )
+    })?;
+    let mut windows = Vec::new();
+    for root in roots {
+        let Some(pid) = object_ref_pid(&dbus, &root).await else {
+            continue;
+        };
+        let Ok(app) = root.as_accessible_proxy(conn.connection()).await else {
+            continue;
+        };
+        let app_id = app.name().await.unwrap_or_default();
+        // The Shell's own hidden composition window is not a user window.
+        if app_id.eq_ignore_ascii_case("gnome-shell") {
+            continue;
+        }
+        let count = app.child_count().await.unwrap_or(0);
+        if count <= 0 {
+            continue;
+        }
+        for index in 0..count.min(MAX_CHILDREN_PER_NODE as i32) {
+            let Ok(child) = app.get_child_at_index(index).await else {
+                continue;
+            };
+            if child.is_null() {
+                continue;
+            }
+            let Ok(proxy) = child.as_accessible_proxy(conn.connection()).await else {
+                continue;
+            };
+            let role = proxy.get_role_name().await.unwrap_or_default();
+            if !is_window_role(&role) {
+                continue;
+            }
+            let state = proxy.get_state().await.ok();
+            let focused = state
+                .as_ref()
+                .is_some_and(|set| set.contains(State::Active) || set.contains(State::Focused));
+            windows.push(DesktopWindow {
+                id: format!("{prefix}:{pid}:{index}"),
+                title: proxy.name().await.unwrap_or_default(),
+                app_id: app_id.clone(),
+                pid: Some(pid),
+                workspace_id: None,
+                focused,
+                child_index: Some(index as usize),
+            });
+        }
+    }
+    Ok(windows)
+}
+
+async fn atspi_focus_async(
+    pid: u32,
+    title: &str,
+    child_index: Option<usize>,
+) -> Result<bool, DesktopError> {
+    let conn = AccessibilityConnection::new().await.map_err(|error| {
+        DesktopError::new(
+            "ax_unavailable",
+            format!("could not connect to AT-SPI: {error}"),
+        )
+    })?;
+    let Some(app_ref) = app_by_pid(&conn, pid).await? else {
+        return Err(DesktopError::new(
+            "not_found",
+            format!("process {pid} no longer exposes an AT-SPI application"),
+        ));
+    };
+    let window_ref = choose_window(&conn, &app_ref, title, child_index).await?;
+    let proxy = window_ref
+        .as_accessible_proxy(conn.connection())
+        .await
+        .map_err(|error| {
+            DesktopError::new(
+                "ax_unavailable",
+                format!("could not open AT-SPI window: {error}"),
+            )
+        })?;
+    let component = proxy
+        .proxies()
+        .await
+        .map_err(|error| {
+            DesktopError::new(
+                "ax_unavailable",
+                format!("could not open AT-SPI component: {error}"),
+            )
+        })?
+        .component()
+        .await
+        .map_err(|error| {
+            DesktopError::new(
+                "ax_unavailable",
+                format!("window has no AT-SPI component: {error}"),
+            )
+        })?;
+    component.grab_focus().await.map_err(|error| {
+        DesktopError::new("action_failed", format!("AT-SPI GrabFocus failed: {error}"))
+    })
 }
 
 async fn read_bounds(proxy: &AccessibleProxy<'_>) -> Option<Bounds> {
@@ -740,6 +1269,7 @@ async fn snapshot_async(
     title: &str,
     max_nodes: usize,
     max_depth: u32,
+    child_index: Option<usize>,
 ) -> Result<(Vec<SnapshotNode>, HashMap<u32, ObjectRefOwned>, bool), DesktopError> {
     let conn = AccessibilityConnection::new().await.map_err(|error| {
         DesktopError::new(
@@ -755,7 +1285,7 @@ async fn snapshot_async(
             ),
         ));
     };
-    let window_ref = choose_window(&conn, &app_ref, title).await?;
+    let window_ref = choose_window(&conn, &app_ref, title, child_index).await?;
 
     let mut nodes = Vec::new();
     let mut refs = HashMap::new();

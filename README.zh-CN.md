@@ -3,6 +3,10 @@
 Linkrd 是通过 USB ACM 同步文本剪贴板的程序，运行在被控电脑的桌面用户会话中。
 与现有 Linkr 文本同步协议兼容。
 
+Linkrd 还提供可选的桌面 RPC。Linux 支持 niri、GNOME 和 KDE Plasma，其他可用 AT-SPI
+的 Linux 桌面也可使用。Windows 使用 Win32 窗口枚举和 UI Automation。协议说明见
+[docs/DESKTOP-RPC.md](docs/DESKTOP-RPC.md)。
+
 仅同步 UTF-8 纯文本，包含空文本；待实现供图片、文件或分块传输功能。
 保留剪贴板变化监听、周期刷新、去重与防回环、写入确认、心跳和 USB 断线重连。
 程序只通过串口与 Linkr 通信，浏览器的 WebSocket 连接由 Linkr 处理。

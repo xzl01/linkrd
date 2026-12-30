@@ -1,4 +1,4 @@
-# Linkrd desktop RPC (preview, Linux first)
+# Linkrd desktop RPC (preview)
 
 Linkrd has a small desktop RPC layer alongside the clipboard protocol. It lets
 the Linkr side ask the controlled computer for windows and accessibility
@@ -7,14 +7,21 @@ The firmware only relays; this repository owns the desktop work.
 
 ## Status in this branch
 
-- Linux backend: **niri window list/focus** and **AT-SPI accessibility**.
-- Other platforms compile and answer `unsupported`; they do not advertise
-  desktop capabilities.
+- Linux backend: **niri window list/focus**, **GNOME Shell extension window
+  list/focus**, and **AT-SPI accessibility**. KDE Plasma and other accessible
+  Linux desktops use the generic AT-SPI application registry for window list,
+  focus, and AX read/act. On GNOME the extension is the primary window backend
+  and AT-SPI remains the AX provider. The extension source is in
+  `contrib/gnome-shell/linkrd@linkr.local`.
+- Windows backend: **Win32 window list/focus** and **Windows UI Automation** for
+  AX read/act.
+- Other platforms compile and answer `unsupported` and keep clipboard working.
 - A debug CLI runs the backend directly and bypasses serial/firmware:
 
 ```sh
-# Run inside the desktop session (or SSH with XDG_RUNTIME_DIR,
-# DBUS_SESSION_BUS_ADDRESS,WAYLAND_DISPLAY and NIRI_SOCKET set).
+# Run inside the desktop session. Linux needs the session D-Bus and AT-SPI
+# environment. niri additionally needs NIRI_SOCKET when Linkrd is started outside
+# the compositor session.
 linkrd desktop status
 linkrd desktop windows
 linkrd desktop snapshot --window-id niri:9 --max-nodes 200 --max-depth 16
@@ -66,7 +73,7 @@ JSON value. A failed call has `ok=false`, empty `result`, and a stable
 
 `unsupported`, `unsupported_method`, `invalid_params`, `not_found`,
 `ax_unavailable`, `stale_target`, `unsupported_action`, `action_failed`,
-`timeout`, `niri_unavailable`.
+`timeout`, `niri_unavailable`, `windows_unavailable`.
 
 Requests have no `reply_to`; replies carry `reply_to` pointing at the request
 message, as normal for this protocol. A request with a duplicate/reused
@@ -89,19 +96,26 @@ AT-SPI to answer. Example:
 
 ### `windows.list` — `{ "includeMinimized"?: bool }`
 
-Currently uses the niri IPC `niri msg --json windows`; `includeMinimized` is
-accepted but niri's list contains the current windows. `windowId` is an opaque
-string (`niri:9`); callers must not parse it beyond passing it back.
-`bounds` is `null` in this first version. `focused` is niri's focus flag.
+On niri this uses the niri IPC `niri msg --json windows`. On GNOME it asks
+the Linkrd Shell extension for normal windows and falls back to top-level
+AT-SPI frames when the extension is unavailable. KDE Plasma and other Linux
+desktops use AT-SPI frames directly. Windows uses `EnumWindows` and reports
+visible titled top-level windows. `includeMinimized` is accepted but the
+backends return their currently exposed windows. `windowId` is opaque and must
+be passed back unchanged. Current forms are `niri:9`, `gnome:<nativeId>`,
+`kde:<pid>:<childIndex>`, `linux:<pid>:<childIndex>`, or `windows:0x<HWND>`.
+`focused` comes from the native backend or AT-SPI state. Applications that do
+not expose an accessibility window frame are omitted from the Linux fallback.
 
 ### `ax.snapshot` — `{ "windowId": "niri:9", "maxNodes"?: 200, "maxDepth"?: 16 }`
 
-Finds the accessibility application by the window's PID, selects the window by
-title, and walks the tree breadth-first. The root node is `elementId "0"`; ids
-are only valid for this snapshot. Limits: `maxNodes` 1–400, `maxDepth` 0–24;
-the result has `truncated: true` when a limit or a per-node child cap was hit.
-Root/child bounds come from AT-SPI `Component.GetExtents` (niri currently
-reports zero x/y for controls, so do not use them for coordinate clicking yet).
+On Linux, finds the accessibility application by the window PID, selects the
+window by title or its AT-SPI child index, and walks the tree breadth-first. On
+Windows, starts from the HWND UI Automation element and walks the Control View.
+The root node is `elementId "0"`; ids are only valid for this snapshot. Limits
+are `maxNodes` 1–400 and `maxDepth` 0–24. The result has `truncated: true`
+when a limit or a per-node child cap was hit. Linux bounds come from AT-SPI
+`Component.GetExtents`, while Windows bounds come from UIA.
 
 A node is:
 
@@ -118,32 +132,39 @@ then fails.
 
 ### `ax.act` — `{ "windowId", "snapshotRevision", "elementId", "action", "value"? }`
 
-Before acting, Linkrd reopens the element and checks role, name and bounds
-within 4 px; any change returns `stale_target`. Action names come from the
-snapshot's `actions` list (`click`, `Press`, …); `press` / `click` / `activate`
-are convenience aliases when such an action exists. `action: "set_value"` (alias
-`set_text`) writes via numeric Value or EditableText; password fields are
-refused. A successful result reports the chosen AT-SPI action name. Actions are
-never retried automatically.
+Before acting, Linkrd checks the snapshot revision and re-reads the target's
+role, name, and bounds within 4 px. Any change returns `stale_target`. Linux
+uses AT-SPI actions. Windows uses UIA Invoke, Toggle, SelectionItem, Value, and
+focus patterns. `press`, `click`, and `activate` are convenience aliases for
+invoke. `action: "set_value"` and `set_text` refuse password fields. Actions
+are never retried automatically.
 
 ### `window.focus` — `{ "windowId": "niri:4" }`
 
-Uses `niri msg action focus-window --id N`. Only niri is supported in this
-preview.
+Uses `niri msg action focus-window --id N` on niri. On GNOME it calls
+`org.linkrd.GnomeBridge.FocusWindowById(windowId)`. KDE and other AT-SPI Linux
+desktops use `Component.GrabFocus`. Windows restores the HWND, calls
+`SetForegroundWindow`, and asks UIA to focus the element. Window IDs are opaque
+and remain valid only while the native window is open.
 
-## Linux prerequisites and known limits
+## Platform prerequisites and known limits
 
-- The backend targets **niri** through `niri msg`, and AT-SPI through the
-  session accessibility bus. Set `NIRI_SOCKET` when launching Linkrd outside a
-  session; `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS` are needed for AT-SPI.
-- AT-SPI registration is opt-in for many apps. On the reference niri session,
-  Firefox and Alacritty did not expose an application root until toolkit
-  accessibility is enabled and the app is restarted. `gnome-calculator` was
-  used to validate the tree and actions (`click` on button `7`).
-- `windows.list`/`window.focus` use niri and therefore return
-  `niri_unavailable` elsewhere. The AT-SPI methods need both niri (for the
-  window-to-PID mapping) and AT-SPI; other desktops are not supported yet.
-- Bounds on niri are currently not reliable for coordinate fallback; actions go
-  through the accessibility Action interface instead.
-- No terminal/file/browser API, no screen capture, and no password field reading
-  are included in this first preview.
+- Linux needs a session D-Bus and AT-SPI registry. Set
+  `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when Linkrd is launched
+  outside the desktop session. niri also needs `NIRI_SOCKET`. KDE Plasma uses
+  the generic AT-SPI provider and does not need a KDE-specific plugin.
+- GNOME window listing and focus use the extension from
+  `contrib/gnome-shell/linkrd@linkr.local`. AT-SPI is still required for AX
+  snapshots and actions. If the extension is absent, top-level AT-SPI frames
+  provide a listing and `window.focus` is unavailable through the extension.
+- AT-SPI registration is opt-in for many Linux applications. Firefox and
+  Alacritty may need toolkit accessibility enabled and an application restart.
+  Applications without an accessible window frame are omitted from the generic
+  Linux list.
+- Windows UI Automation depends on the current interactive user session.
+  Elevated or secure-desktop windows can reject focus or expose a restricted
+  tree. Linkrd never reads password values and does not elevate itself.
+- `windows.list` and `window.focus` are capability-gated. A missing native
+  provider returns an explicit error and does not make Linkrd advertise a
+  guessed window list.
+- No terminal, file, browser API, or screen capture is included in this preview.

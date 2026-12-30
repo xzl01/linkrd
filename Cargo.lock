@@ -888,6 +888,7 @@ dependencies = [
  "tracing-rolling-file",
  "tracing-subscriber",
  "uuid",
+ "windows",
  "windows-registry",
  "windows-sys 0.61.2",
 ]

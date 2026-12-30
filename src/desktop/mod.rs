@@ -3,9 +3,9 @@
 //! Linkrd keeps the OS-specific work behind one small trait. The Linkrd
 //! protocol carries JSON RPC requests through `RpcRequest`/`RpcReply`; the
 //! firmware only relays them (see `docs/FIRMWARE-REQUIREMENTS.md`). The first
-//! backend targets Linux (niri window list + AT-SPI accessibility); other
-//! platforms answer `unsupported` instead of advertising capabilities they do
-//! not have.
+//! backends target Linux niri, GNOME, and AT-SPI sessions plus Windows UI
+//! Automation. Other platforms answer `unsupported` instead of advertising
+//! capabilities they do not have.
 
 use serde_json::{Value, json};
 
@@ -69,7 +69,7 @@ impl DesktopBackend for UnsupportedDesktop {
                     "backend": "unsupported",
                     "accessibility": false,
                     "windows": false,
-                    "notes": ["desktop RPC is implemented for Linux (niri + AT-SPI) in this build"],
+                    "notes": ["desktop RPC is implemented for Linux niri/GNOME/AT-SPI sessions and Windows UI Automation in this build"],
                 }),
             ));
         }
@@ -111,7 +111,11 @@ pub fn open() -> Box<dyn DesktopBackend> {
     {
         return Box::new(linux::LinuxDesktop::new());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        return Box::new(windows::WindowsDesktop::new());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         Box::new(UnsupportedDesktop)
     }
@@ -134,6 +138,9 @@ pub(crate) fn status_value(capabilities: Vec<String>, backend: &str, extra: Valu
 
 #[cfg(target_os = "linux")]
 mod linux;
+
+#[cfg(target_os = "windows")]
+mod windows;
 
 #[cfg(test)]
 mod tests {
